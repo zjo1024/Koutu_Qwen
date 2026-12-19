@@ -2,6 +2,7 @@ import { useState, useRef, useCallback, useEffect } from 'react';
 import { runGraphCut, SegmentationResult } from './lib/graphcut';
 
 type Tool = 'foreground' | 'background' | 'eraser';
+type ViewMode = 'edit' | 'result' | 'compare';
 
 export default function App() {
   const [image, setImage] = useState<HTMLImageElement | null>(null);
@@ -9,20 +10,25 @@ export default function App() {
   const [brushSize, setBrushSize] = useState(15);
   const [isProcessing, setIsProcessing] = useState(false);
   const [result, setResult] = useState<SegmentationResult | null>(null);
-  const [showResult, setShowResult] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>('edit');
   const [progress, setProgress] = useState('');
   const [markCount, setMarkCount] = useState(0);
+  const [comparePos, setComparePos] = useState(50);
+  const [showEdges, setShowEdges] = useState(false);
   
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement>(null);
+  const compareCanvasRef = useRef<HTMLCanvasElement>(null);
   const isDrawingRef = useRef(false);
   const marksRef = useRef<Uint8Array | null>(null);
+  const undoStackRef = useRef<Uint8Array[]>([]);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
   const imageDataRef = useRef<ImageData | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasContainerRef = useRef<HTMLDivElement>(null);
+  const [displayScale, setDisplayScale] = useState(1);
 
   // Handle image upload
   const handleImageUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
@@ -45,9 +51,10 @@ export default function App() {
         setCanvasSize({ width: w, height: h });
         setImage(img);
         setResult(null);
-        setShowResult(false);
+        setViewMode('edit');
         setMarkCount(0);
         marksRef.current = new Uint8Array(w * h);
+        undoStackRef.current = [];
       };
       img.src = event.target?.result as string;
     };
@@ -71,6 +78,24 @@ export default function App() {
     }
   }, [image, canvasSize]);
 
+  // Save undo state before drawing
+  const saveUndoState = useCallback(() => {
+    if (!marksRef.current) return;
+    const copy = new Uint8Array(marksRef.current);
+    undoStackRef.current.push(copy);
+    if (undoStackRef.current.length > 20) {
+      undoStackRef.current.shift();
+    }
+  }, []);
+
+  // Undo last mark
+  const undo = useCallback(() => {
+    if (undoStackRef.current.length === 0 || !marksRef.current) return;
+    const prev = undoStackRef.current.pop()!;
+    marksRef.current.set(prev);
+    drawOverlay();
+  }, []);
+
   // Draw marks overlay
   const drawOverlay = useCallback(() => {
     if (!overlayCanvasRef.current || !marksRef.current) return;
@@ -89,18 +114,17 @@ export default function App() {
         overlayData.data[idx] = 0;
         overlayData.data[idx + 1] = 200;
         overlayData.data[idx + 2] = 0;
-        overlayData.data[idx + 3] = 120;
+        overlayData.data[idx + 3] = 130;
       } else if (marks[i] === 2) {
         overlayData.data[idx] = 220;
         overlayData.data[idx + 1] = 0;
         overlayData.data[idx + 2] = 0;
-        overlayData.data[idx + 3] = 120;
+        overlayData.data[idx + 3] = 130;
       }
     }
     
     ctx.putImageData(overlayData, 0, 0);
     
-    // Update mark count
     let count = 0;
     for (let i = 0; i < marks.length; i++) {
       if (marks[i] !== 0) count++;
@@ -109,7 +133,7 @@ export default function App() {
   }, [canvasSize]);
 
   // Draw segmentation result
-  const drawResult = useCallback((segResult: SegmentationResult) => {
+  const drawResult = useCallback((segResult: SegmentationResult, edges: boolean = false) => {
     if (!resultCanvasRef.current || !imageDataRef.current) return;
     
     const canvas = resultCanvasRef.current;
@@ -119,24 +143,117 @@ export default function App() {
     
     const imgData = imageDataRef.current.data;
     const resultData = ctx.createImageData(canvasSize.width, canvasSize.height);
+    const w = canvasSize.width;
+    const h = canvasSize.height;
     
-    for (let i = 0; i < canvasSize.width * canvasSize.height; i++) {
+    for (let i = 0; i < w * h; i++) {
       const idx = i * 4;
       if (segResult.mask[i] === 0) {
+        // Foreground - show original color
         resultData.data[idx] = imgData[idx];
         resultData.data[idx + 1] = imgData[idx + 1];
         resultData.data[idx + 2] = imgData[idx + 2];
         resultData.data[idx + 3] = 255;
       } else {
+        // Background - checkerboard
         const checkerSize = 8;
-        const cx = Math.floor((i % canvasSize.width) / checkerSize);
-        const cy = Math.floor(Math.floor(i / canvasSize.width) / checkerSize);
+        const cx = Math.floor((i % w) / checkerSize);
+        const cy = Math.floor(Math.floor(i / w) / checkerSize);
         const isLight = (cx + cy) % 2 === 0;
         
         resultData.data[idx] = isLight ? 220 : 180;
         resultData.data[idx + 1] = isLight ? 220 : 180;
         resultData.data[idx + 2] = isLight ? 220 : 180;
         resultData.data[idx + 3] = 255;
+      }
+    }
+    
+    // Draw edges if requested
+    if (edges) {
+      for (let y = 1; y < h - 1; y++) {
+        for (let x = 1; x < w - 1; x++) {
+          const i = y * w + x;
+          const current = segResult.mask[i];
+          
+          // Check if this is a boundary pixel
+          const isEdge = 
+            segResult.mask[i - 1] !== current ||
+            segResult.mask[i + 1] !== current ||
+            segResult.mask[i - w] !== current ||
+            segResult.mask[i + w] !== current;
+          
+          if (isEdge) {
+            const idx = i * 4;
+            resultData.data[idx] = 255;
+            resultData.data[idx + 1] = 100;
+            resultData.data[idx + 2] = 50;
+            resultData.data[idx + 3] = 255;
+          }
+        }
+      }
+    }
+    
+    ctx.putImageData(resultData, 0, 0);
+  }, [canvasSize]);
+
+  // Draw comparison view
+  const drawCompare = useCallback((segResult: SegmentationResult, pos: number) => {
+    if (!compareCanvasRef.current || !imageDataRef.current) return;
+    
+    const canvas = compareCanvasRef.current;
+    const ctx = canvas.getContext('2d')!;
+    canvas.width = canvasSize.width;
+    canvas.height = canvasSize.height;
+    
+    const imgData = imageDataRef.current.data;
+    const resultData = ctx.createImageData(canvasSize.width, canvasSize.height);
+    const w = canvasSize.width;
+    const h = canvasSize.height;
+    const splitX = Math.floor(w * pos / 100);
+    
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const idx = i * 4;
+        
+        if (x < splitX) {
+          // Left side: original
+          resultData.data[idx] = imgData[idx];
+          resultData.data[idx + 1] = imgData[idx + 1];
+          resultData.data[idx + 2] = imgData[idx + 2];
+          resultData.data[idx + 3] = 255;
+        } else {
+          // Right side: result
+          if (segResult.mask[i] === 0) {
+            resultData.data[idx] = imgData[idx];
+            resultData.data[idx + 1] = imgData[idx + 1];
+            resultData.data[idx + 2] = imgData[idx + 2];
+            resultData.data[idx + 3] = 255;
+          } else {
+            const checkerSize = 8;
+            const cx = Math.floor(x / checkerSize);
+            const cy = Math.floor(y / checkerSize);
+            const isLight = (cx + cy) % 2 === 0;
+            resultData.data[idx] = isLight ? 220 : 180;
+            resultData.data[idx + 1] = isLight ? 220 : 180;
+            resultData.data[idx + 2] = isLight ? 220 : 180;
+            resultData.data[idx + 3] = 255;
+          }
+        }
+      }
+    }
+    
+    // Draw split line
+    for (let y = 0; y < h; y++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const px = splitX + dx;
+        if (px >= 0 && px < w) {
+          const idx = (y * w + px) * 4;
+          resultData.data[idx] = 255;
+          resultData.data[idx + 1] = 255;
+          resultData.data[idx + 2] = 255;
+          resultData.data[idx + 3] = 200;
+        }
       }
     }
     
@@ -202,25 +319,38 @@ export default function App() {
 
   // Mouse handlers
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (showResult || isProcessing) return;
+    if (viewMode !== 'edit' || isProcessing) return;
     isDrawingRef.current = true;
+    saveUndoState();
     const { x, y } = getCanvasCoords(e);
     lastPointRef.current = { x, y };
     drawMark(x, y);
-  }, [getCanvasCoords, drawMark, showResult, isProcessing]);
+  }, [getCanvasCoords, drawMark, viewMode, isProcessing, saveUndoState]);
 
   const handleMouseMove = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!isDrawingRef.current || showResult || isProcessing) return;
+    // Update cursor position for brush indicator
+    if (canvasContainerRef.current) {
+      const rect = canvasContainerRef.current.getBoundingClientRect();
+      setCursorPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+    }
+    
+    if (!isDrawingRef.current || viewMode !== 'edit' || isProcessing) return;
     const { x, y } = getCanvasCoords(e);
     if (lastPointRef.current) {
       interpolateAndDraw(lastPointRef.current.x, lastPointRef.current.y, x, y);
     }
     lastPointRef.current = { x, y };
-  }, [getCanvasCoords, interpolateAndDraw, showResult, isProcessing]);
+  }, [getCanvasCoords, interpolateAndDraw, viewMode, isProcessing]);
 
   const handleMouseUp = useCallback(() => {
     isDrawingRef.current = false;
     lastPointRef.current = null;
+  }, []);
+
+  const handleMouseLeave = useCallback(() => {
+    isDrawingRef.current = false;
+    lastPointRef.current = null;
+    setCursorPos(null);
   }, []);
 
   // Run segmentation
@@ -238,26 +368,26 @@ export default function App() {
       const imgData = imageDataRef.current.data;
       const marks = marksRef.current;
       
-      setProgress('正在构建图结构...');
+      setProgress('正在构建图结构（像素→节点，颜色差异→边权）...');
       await new Promise(resolve => setTimeout(resolve, 50));
       
-      setProgress('正在执行图论切割算法（最大流/最小割）...');
+      setProgress('正在执行最大流/最小割算法...');
       await new Promise(resolve => setTimeout(resolve, 50));
       
       const segResult = runGraphCut(imgData, w, h, marks, brushSize);
       
       setResult(segResult);
-      setShowResult(true);
+      setViewMode('result');
       setProgress('');
       
-      drawResult(segResult);
+      drawResult(segResult, showEdges);
     } catch (err) {
       console.error('Segmentation error:', err);
       setProgress('处理出错，请重试');
     }
     
     setIsProcessing(false);
-  }, [canvasSize, brushSize, drawResult]);
+  }, [canvasSize, brushSize, drawResult, showEdges]);
 
   // Download result
   const downloadResult = useCallback(() => {
@@ -289,54 +419,141 @@ export default function App() {
     ctx.putImageData(resultData, 0, 0);
     
     const link = document.createElement('a');
-    link.download = 'cutout.png';
+    link.download = 'graphcut-result.png';
     link.href = canvas.toDataURL('image/png');
     link.click();
   }, [result, canvasSize]);
 
   // Reset and edit again
   const resetResult = useCallback(() => {
-    setShowResult(false);
+    setViewMode('edit');
     setResult(null);
   }, []);
+
+  // Clear all marks
+  const clearMarks = useCallback(() => {
+    if (marksRef.current) {
+      saveUndoState();
+      marksRef.current.fill(0);
+      drawOverlay();
+    }
+  }, [drawOverlay, saveUndoState]);
 
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isProcessing) return;
+      const target = e.target as HTMLElement;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
+      
       if (e.key === 'f' || e.key === 'F') setTool('foreground');
       else if (e.key === 'b' || e.key === 'B') setTool('background');
       else if (e.key === 'e' || e.key === 'E') setTool('eraser');
       else if (e.key === '[') setBrushSize(s => Math.max(3, s - 3));
       else if (e.key === ']') setBrushSize(s => Math.min(50, s + 3));
-      else if (e.key === 'Enter' && !showResult && image) runSegmentation();
+      else if (e.key === 'Enter' && viewMode === 'edit' && image) runSegmentation();
+      else if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isProcessing, showResult, image, runSegmentation]);
+  }, [isProcessing, viewMode, image, runSegmentation, undo]);
 
-  // Clear all marks
-  const clearMarks = useCallback(() => {
-    if (marksRef.current) {
-      marksRef.current.fill(0);
-      drawOverlay();
+  // Update result display when showEdges changes
+  useEffect(() => {
+    if (result && viewMode === 'result') {
+      drawResult(result, showEdges);
     }
-  }, [drawOverlay]);
+  }, [showEdges, result, viewMode, drawResult]);
+
+  // Update compare view when comparePos changes
+  useEffect(() => {
+    if (result && viewMode === 'compare') {
+      drawCompare(result, comparePos);
+    }
+  }, [comparePos, result, viewMode, drawCompare]);
+
+  // Handle compare slider drag
+  const handleCompareMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.buttons !== 1) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const pos = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+    setComparePos(pos);
+  }, []);
+
+  const handleCompareClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const pos = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+    setComparePos(pos);
+  }, []);
+
+  // Calculate display scale for brush cursor using ResizeObserver
+  useEffect(() => {
+    if (!canvasRef.current || canvasSize.width === 0) return;
+    const canvasEl = canvasRef.current;
+    
+    const updateScale = () => {
+      const rect = canvasEl.getBoundingClientRect();
+      if (rect.width > 0) {
+        setDisplayScale(rect.width / canvasSize.width);
+      }
+    };
+    
+    updateScale();
+    
+    const observer = new ResizeObserver(updateScale);
+    observer.observe(canvasEl);
+    
+    return () => observer.disconnect();
+  }, [canvasSize, viewMode]);
+
+  const toolColor = tool === 'foreground' ? '#22c55e' : tool === 'background' ? '#ef4444' : '#a3a3a3';
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900">
       {/* Header */}
       <header className="border-b border-white/10 backdrop-blur-sm bg-white/5">
-        <div className="max-w-7xl mx-auto px-4 py-4 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-pink-500 flex items-center justify-center shadow-lg shadow-violet-500/30">
-            <svg className="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
-            </svg>
+        <div className="max-w-7xl mx-auto px-4 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-pink-500 flex items-center justify-center shadow-lg shadow-violet-500/30">
+              <svg className="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
+              </svg>
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-white">Graph Cut 智能抠图</h1>
+              <p className="text-xs text-white/50">基于图论最小割算法 · Max-Flow / Min-Cut</p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-xl font-bold text-white">Graph Cut 智能抠图</h1>
-            <p className="text-xs text-white/50">基于图论最小割算法 · Max-Flow / Min-Cut</p>
-          </div>
+          
+          {/* View mode tabs (when result exists) */}
+          {result && (
+            <div className="flex gap-1 bg-white/5 rounded-xl p-1 border border-white/10">
+              <button
+                onClick={() => setViewMode('result')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
+                  viewMode === 'result' ? 'bg-violet-500/30 text-violet-200' : 'text-white/50 hover:text-white/80'
+                }`}
+              >
+                结果
+              </button>
+              <button
+                onClick={() => setViewMode('compare')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
+                  viewMode === 'compare' ? 'bg-violet-500/30 text-violet-200' : 'text-white/50 hover:text-white/80'
+                }`}
+              >
+                对比
+              </button>
+              <button
+                onClick={() => setViewMode('edit')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
+                  viewMode === 'edit' ? 'bg-violet-500/30 text-violet-200' : 'text-white/50 hover:text-white/80'
+                }`}
+              >
+                编辑
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -368,7 +585,7 @@ export default function App() {
             </div>
 
             {/* Tools */}
-            {image && (
+            {image && viewMode === 'edit' && (
               <>
                 <div className="bg-white/10 backdrop-blur-sm rounded-2xl p-4 border border-white/10">
                   <h3 className="text-sm font-semibold text-white/80 mb-3 flex items-center gap-2">
@@ -439,49 +656,75 @@ export default function App() {
                     操作
                   </h3>
                   
-                  {!showResult ? (
-                    <button
-                      onClick={runSegmentation}
-                      disabled={isProcessing}
-                      className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-violet-600 to-pink-600 text-white font-semibold hover:from-violet-500 hover:to-pink-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-lg shadow-violet-500/25 active:scale-[0.98]"
-                    >
-                      {isProcessing ? (
-                        <span className="flex items-center justify-center gap-2">
-                          <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                          </svg>
-                          计算中...
-                        </span>
-                      ) : '🚀 执行抠图'}
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        onClick={downloadResult}
-                        className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-semibold hover:from-emerald-500 hover:to-teal-500 transition-all shadow-lg shadow-emerald-500/25 active:scale-[0.98]"
-                      >
-                        💾 下载透明PNG
-                      </button>
-                      <button
-                        onClick={resetResult}
-                        className="w-full py-3 px-4 rounded-xl bg-white/10 text-white font-semibold hover:bg-white/20 transition-all active:scale-[0.98]"
-                      >
-                        ✏️ 继续编辑标记
-                      </button>
-                    </>
-                  )}
+                  <button
+                    onClick={runSegmentation}
+                    disabled={isProcessing}
+                    className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-violet-600 to-pink-600 text-white font-semibold hover:from-violet-500 hover:to-pink-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-lg shadow-violet-500/25 active:scale-[0.98]"
+                  >
+                    {isProcessing ? (
+                      <span className="flex items-center justify-center gap-2">
+                        <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                        </svg>
+                        计算中...
+                      </span>
+                    ) : '🚀 执行抠图'}
+                  </button>
                   
-                  {!showResult && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={undo}
+                      disabled={undoStackRef.current.length === 0}
+                      className="py-2 px-3 rounded-xl bg-white/5 text-white/60 text-sm hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed transition-all"
+                    >
+                      ↩️ 撤销
+                    </button>
                     <button
                       onClick={clearMarks}
-                      className="w-full py-2 px-4 rounded-xl bg-white/5 text-white/60 text-sm hover:bg-red-500/10 hover:text-red-300 transition-all"
+                      className="py-2 px-3 rounded-xl bg-white/5 text-white/60 text-sm hover:bg-red-500/10 hover:text-red-300 transition-all"
                     >
-                      🗑️ 清除所有标记
+                      🗑️ 清除
                     </button>
-                  )}
+                  </div>
                 </div>
               </>
+            )}
+
+            {/* Result actions */}
+            {result && viewMode !== 'edit' && (
+              <div className="bg-white/10 backdrop-blur-sm rounded-2xl p-4 border border-white/10 space-y-2">
+                <h3 className="text-sm font-semibold text-white/80 mb-3 flex items-center gap-2">
+                  <span className="w-5 h-5 rounded-md bg-emerald-500/20 flex items-center justify-center text-xs">✅</span>
+                  结果操作
+                </h3>
+                
+                <button
+                  onClick={downloadResult}
+                  className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-semibold hover:from-emerald-500 hover:to-teal-500 transition-all shadow-lg shadow-emerald-500/25 active:scale-[0.98]"
+                >
+                  💾 下载透明PNG
+                </button>
+                
+                <button
+                  onClick={() => setViewMode('edit')}
+                  className="w-full py-3 px-4 rounded-xl bg-white/10 text-white font-semibold hover:bg-white/20 transition-all active:scale-[0.98]"
+                >
+                  ✏️ 继续编辑标记
+                </button>
+                
+                <div className="flex items-center gap-2 pt-2">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showEdges}
+                      onChange={(e) => setShowEdges(e.target.checked)}
+                      className="accent-violet-500"
+                    />
+                    <span className="text-xs text-white/60">显示分割边缘</span>
+                  </label>
+                </div>
+              </div>
             )}
 
             {/* Instructions */}
@@ -510,7 +753,8 @@ export default function App() {
                   <span><kbd className="px-1 py-0.5 bg-white/10 rounded text-white/50">B</kbd> 背景</span>
                   <span><kbd className="px-1 py-0.5 bg-white/10 rounded text-white/50">E</kbd> 橡皮</span>
                   <span><kbd className="px-1 py-0.5 bg-white/10 rounded text-white/50">[ ]</kbd> 画笔大小</span>
-                  <span className="col-span-2"><kbd className="px-1 py-0.5 bg-white/10 rounded text-white/50">Enter</kbd> 执行抠图</span>
+                  <span><kbd className="px-1 py-0.5 bg-white/10 rounded text-white/50">⌘Z</kbd> 撤销</span>
+                  <span><kbd className="px-1 py-0.5 bg-white/10 rounded text-white/50">Enter</kbd> 执行</span>
                 </div>
               </div>
             </div>
@@ -540,18 +784,30 @@ export default function App() {
                   </div>
                 )}
                 
+                {/* Compare slider label */}
+                {viewMode === 'compare' && (
+                  <div className="mb-2 flex items-center justify-between text-xs text-white/40">
+                    <span className="px-2 py-1 rounded bg-white/5">原图</span>
+                    <span>拖动滑块对比 ← →</span>
+                    <span className="px-2 py-1 rounded bg-white/5">抠图结果</span>
+                  </div>
+                )}
+                
                 {/* Canvas container */}
                 <div 
-                  ref={containerRef}
-                  className="flex-1 flex items-center justify-center overflow-auto bg-[repeating-conic-gradient(#1a1a2e_0%_25%,#16162a_0%_50%)] bg-[length:20px_20px] rounded-xl relative"
-                  onMouseMove={(e) => {
-                    if (showResult || isProcessing) { setCursorPos(null); return; }
-                    const rect = containerRef.current?.getBoundingClientRect();
+                  ref={canvasContainerRef}
+                  className={`flex-1 flex items-center justify-center overflow-auto rounded-xl relative ${
+                    viewMode === 'compare' ? 'cursor-col-resize' : 'bg-[repeating-conic-gradient(#1a1a2e_0%_25%,#16162a_0%_50%)] bg-[length:20px_20px]'
+                  }`}
+                  onMouseMove={viewMode === 'compare' ? handleCompareMove : (e) => {
+                    if (viewMode !== 'edit' || isProcessing) { setCursorPos(null); return; }
+                    const rect = canvasContainerRef.current?.getBoundingClientRect();
                     if (rect) {
                       setCursorPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
                     }
                   }}
-                  onMouseLeave={() => setCursorPos(null)}
+                  onMouseDown={viewMode === 'compare' ? handleCompareClick : undefined}
+                  onMouseLeave={() => { setCursorPos(null); }}
                 >
                   <div className="relative inline-block">
                     {/* Base image canvas */}
@@ -561,7 +817,7 @@ export default function App() {
                       style={{ 
                         maxWidth: '100%', 
                         maxHeight: '580px',
-                        display: showResult ? 'none' : 'block'
+                        display: viewMode === 'edit' ? 'block' : 'none'
                       }}
                     />
                     
@@ -573,12 +829,12 @@ export default function App() {
                         maxWidth: '100%',
                         maxHeight: '580px',
                         cursor: 'none',
-                        display: showResult ? 'none' : 'block'
+                        display: viewMode === 'edit' ? 'block' : 'none'
                       }}
                       onMouseDown={handleMouseDown}
                       onMouseMove={handleMouseMove}
                       onMouseUp={handleMouseUp}
-                      onMouseLeave={handleMouseUp}
+                      onMouseLeave={handleMouseLeave}
                     />
                     
                     {/* Result canvas */}
@@ -588,24 +844,51 @@ export default function App() {
                       style={{ 
                         maxWidth: '100%', 
                         maxHeight: '580px',
-                        display: showResult ? 'block' : 'none'
+                        display: viewMode === 'result' ? 'block' : 'none'
+                      }}
+                    />
+                    
+                    {/* Compare canvas */}
+                    <canvas
+                      ref={compareCanvasRef}
+                      className="rounded-lg"
+                      style={{ 
+                        maxWidth: '100%', 
+                        maxHeight: '580px',
+                        display: viewMode === 'compare' ? 'block' : 'none'
                       }}
                     />
                     
                     {/* Brush cursor indicator */}
-                    {!showResult && !isProcessing && cursorPos && (
+                    {viewMode === 'edit' && !isProcessing && cursorPos && (
                       <div
-                        className="absolute pointer-events-none rounded-full border-2"
+                        className="absolute pointer-events-none rounded-full border-2 mix-blend-screen"
                         style={{
-                          width: `${brushSize * (containerRef.current ? (containerRef.current.querySelector('canvas')?.getBoundingClientRect().width || 1) / canvasSize.width : 1)}px`,
-                          height: `${brushSize * (containerRef.current ? (containerRef.current.querySelector('canvas')?.getBoundingClientRect().width || 1) / canvasSize.width : 1)}px`,
+                          width: `${brushSize * displayScale}px`,
+                          height: `${brushSize * displayScale}px`,
                           left: `${cursorPos.x}px`,
                           top: `${cursorPos.y}px`,
                           transform: 'translate(-50%, -50%)',
-                          borderColor: tool === 'foreground' ? '#22c55e' : tool === 'background' ? '#ef4444' : '#a3a3a3',
-                          backgroundColor: tool === 'foreground' ? 'rgba(34,197,94,0.15)' : tool === 'background' ? 'rgba(239,68,68,0.15)' : 'rgba(163,163,163,0.15)',
+                          borderColor: toolColor,
+                          backgroundColor: `${toolColor}20`,
+                          boxShadow: `0 0 4px ${toolColor}40`,
                         }}
                       />
+                    )}
+                    
+                    {/* Compare slider handle */}
+                    {viewMode === 'compare' && (
+                      <div
+                        className="absolute top-0 bottom-0 pointer-events-none"
+                        style={{ left: `${comparePos}%`, transform: 'translateX(-50%)' }}
+                      >
+                        <div className="w-0.5 h-full bg-white/80 shadow-lg" />
+                        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white shadow-lg flex items-center justify-center">
+                          <svg className="w-4 h-4 text-gray-700" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
+                          </svg>
+                        </div>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -614,10 +897,14 @@ export default function App() {
                 <div className="mt-3 flex items-center justify-between text-xs text-white/40 px-1">
                   <span>📐 {canvasSize.width} × {canvasSize.height}px</span>
                   <span>
-                    {showResult ? (
-                      <span className="text-emerald-400">✅ 分割完成</span>
-                    ) : (
+                    {viewMode === 'edit' && (
                       <span>已标记 {markCount.toLocaleString()} 个像素</span>
+                    )}
+                    {viewMode === 'result' && (
+                      <span className="text-emerald-400">✅ 分割完成 {showEdges ? '(显示边缘)' : ''}</span>
+                    )}
+                    {viewMode === 'compare' && (
+                      <span>对比位置: {Math.round(comparePos)}%</span>
                     )}
                   </span>
                 </div>
